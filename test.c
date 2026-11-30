@@ -1,11 +1,12 @@
 #include <stdio.h>
 #include "brittle.h"
 
-static int hexeq(const uint8_t *b, const char *hex) {
-    char s[33];
-    for (int i = 0; i < 16; i++) snprintf(s + 2 * i, 3, "%02x", b[i]);
+static int hexeqn(const uint8_t *b, int n, const char *hex) {
+    char s[65];
+    for (int i = 0; i < n; i++) snprintf(s + 2 * i, 3, "%02x", b[i]);
     return !strcmp(s, hex);
 }
+static int hexeq(const uint8_t *b, const char *hex) { return hexeqn(b, 16, hex); }
 
 int main(void) {
     int bad = 0;
@@ -24,7 +25,7 @@ int main(void) {
     if (!hexeq(k.rk + 160, "d014f9a8c9ee2589e13f0cc8b6630ca6")) { printf("FAIL: AES-128 key expansion\n"); bad = 1; }
 
     /* resuming brittle1 at any block boundary matches hashing in one go */
-    uint8_t msg[200], h[16], want[16], got[16];
+    uint8_t msg[200], h[16], want[16], got[32];
     for (int i = 0; i < 200; i++) msg[i] = (uint8_t)(i * 7 + 3);
     for (size_t n = 0; n <= 200; n++) {
         brittle1(msg, n, want);
@@ -97,6 +98,68 @@ int main(void) {
             if (!memcmp(got, seen[v][33], 16)) { printf("FAIL: brittle%d ignored byte %d\n", v + 1, i); bad = 1; }
         }
 
-    printf("%s: AES-128, golden vectors, resume, streaming, prefix and byte sensitivity\n", bad ? "FAIL" : "ok");
+    /* ---- AES-256 and brittle5 */
+    uint8_t key256[32];
+    for (int i = 0; i < 32; i++) key256[i] = (uint8_t)i;
+    bt_key256 k256;
+    bt_expand256(&k256, key256); /* FIPS-197 appendix C.3 */
+    bt_encrypt_rk(k256.rk, 14, pt, ct);
+    if (!hexeq(ct, "8ea2b7ca516745bfeafc49904b496089")) { printf("FAIL: AES-256 FIPS-197 C.3\n"); bad = 1; }
+    const uint8_t k3[32] = {0x60, 0x3d, 0xeb, 0x10, 0x15, 0xca, 0x71, 0xbe, 0x2b, 0x73, 0xae, 0xf0, 0x85, 0x7d, 0x77, 0x81,
+                            0x1f, 0x35, 0x2c, 0x07, 0x3b, 0x61, 0x08, 0xd7, 0x2d, 0x98, 0x10, 0xa3, 0x09, 0x14, 0xdf, 0xf4};
+    bt_expand256(&k256, k3); /* FIPS-197 appendix A.3: last round key */
+    if (!hexeq(k256.rk + 224, "fe4890d1e6188d0b046df344706c631e")) { printf("FAIL: AES-256 key expansion\n"); bad = 1; }
+
+    static uint8_t seen5[201][32];
+    uint8_t got5[32];
+    for (size_t n = 0; n <= 200; n++) {
+        brittle5(msg, n, seen5[n]);
+        for (size_t j = 0; j < n; j++)
+            if (!memcmp(seen5[n], seen5[j], 32)) { printf("FAIL: brittle5 prefixes %zu, %zu collide\n", j, n); bad = 1; }
+    }
+    static const struct { int n; const char *hex; } kat5[] = {
+        {0, "df2fd86b035d9d9535dcfe97ab04ffade4a0dce612a1989a65880f16813b6727"},
+        {1, "dae9f2de184965d042481b3544a415b078c37c915ad8684cde4023bbebca85b6"},
+        {15, "d5bfce99471d8d38acdc9ef0c49e198d32245706ea173f52772c10de3486282d"},
+        {16, "2d55a752c4a70c060fadd6d09b4ec7988117f8946dee19b5c1c2be5a1f4d7582"},
+        {17, "a15cac016d1edb07f2828b71f72c11bbd264779ed76e14f9e88f3776b6428676"},
+        {33, "ec0e8c2debc92adf74587ea0a8631112eafaf6c5d3f3850f6b8ba9a656fdbf4f"},
+    };
+    for (size_t i = 0; i < sizeof kat5 / sizeof *kat5; i++)
+        if (!hexeqn(seen5[kat5[i].n], 32, kat5[i].hex)) {
+            printf("FAIL: brittle5 golden vector n=%d\n", kat5[i].n);
+            bad = 1;
+        }
+    brittle5(NULL, 0, got5);
+    if (memcmp(got5, seen5[0], 32)) { printf("FAIL: brittle5 NULL empty input\n"); bad = 1; }
+    for (size_t c = 0; c < sizeof chunks / sizeof *chunks; c++)
+        for (size_t n = 0; n <= 200; n++) {
+            bt_stream s;
+            bt_stream_init(&s, 5);
+            for (size_t off = 0; off < n;) {
+                size_t take = n - off < chunks[c] ? n - off : chunks[c];
+                bt_stream_update(&s, msg + off, take);
+                off += take;
+            }
+            bt_stream_final(&s, got5);
+            if (memcmp(got5, seen5[n], 32)) { printf("FAIL: brittle5 stream n=%zu chunk=%zu\n", n, chunks[c]); bad = 1; }
+        }
+    for (int i = 0; i < 33; i++) {
+        msg[i] ^= 0x80;
+        brittle5(msg, 33, got5);
+        msg[i] ^= 0x80;
+        if (!memcmp(got5, seen5[33], 32)) { printf("FAIL: brittle5 ignored byte %d\n", i); bad = 1; }
+    }
+
+    /* challenge r1, solved: with one AES round, m enters linearly and g ^ h is
+       constant, so the state depends only on the XOR of the two blocks */
+    const char *iou = "I owe you $10. \nFrom: Tim Ball \n", *uoi = "I owe you $90. \nFrom: Tim Bill \n";
+    uint8_t d1[32], d2[32];
+    brittle5_rounds(1, iou, 32, d1), brittle5_rounds(1, uoi, 32, d2);
+    if (memcmp(d1, d2, 32)) { printf("FAIL: 1-round brittle5 collision\n"); bad = 1; }
+    brittle5(iou, 32, d1), brittle5(uoi, 32, d2);
+    if (!memcmp(d1, d2, 32)) { printf("FAIL: full brittle5 collides on the 1-round pair\n"); bad = 1; }
+
+    printf("%s: AES-128/256, golden vectors, resume, streaming, prefix and byte sensitivity, r1 collision\n", bad ? "FAIL" : "ok");
     return bad;
 }

@@ -4,9 +4,11 @@ Toy cryptographic hashes, each one secure until the next section. **None of
 these are secure. Use [BLAKE3](https://github.com/BLAKE3-team/BLAKE3).**
 
 brittle is a ladder. Each version confidently fixes whatever broke the last one,
-and each comes with the attack that breaks it on a laptop. Every version uses
-real AES-128 (checked against FIPS-197) as its only primitive, so the cipher is
-never the problem. The problem is always the part somebody designed.
+and each comes with the attack that breaks it on a laptop, until the last one,
+which comes with a proof, an asterisk and a list of challenges. Every version
+uses real AES (AES-128, or AES-256 for brittle5, checked against FIPS-197) as
+its only primitive, so the cipher is never the problem. The problem is always
+the part somebody designed.
 
 | version  | construction                                       | broken by                       | lasted |
 |----------|----------------------------------------------------|---------------------------------|--------|
@@ -14,6 +16,7 @@ never the problem. The problem is always the part somebody designed.
 | brittle2 | per-block values bound to position, XORed, finalized | Gaussian elimination over GF(2) | 0.1 s  |
 | brittle3 | same, summed mod 2^128                             | Wagner's generalized birthday   | 2 s    |
 | brittle4 | sequential Davies–Meyer, block counter, one-way finalization | nothing clever; generic rho | 31 s at 64 bits, ~5,500 laptop-years at 128 |
+| brittle5 | Hirose double-length on AES-256, 256-bit state | [open challenges](#challenges) | 2^124 proven, assuming something false |
 
 ```
 make check    # known answers, then every attack end to end
@@ -156,18 +159,96 @@ hashes in under a second, which is why real hashes output 256 bits.
   interest. Years of other people failing to break a design is the only
   security evidence that counts.
 
+## brittle5: twice the width, a proof, and an asterisk
+
+```
+state (g, h), 16 bytes each.  For block i:
+    x = g ^ ctr_i,   K = h || m                 (a 256-bit AES key)
+    g = AES-256_K(x) ^ x
+    h = AES-256_K(x ^ c) ^ x ^ c
+final block: m = length, and "brittle5 finale!" instead of ctr_i
+digest = g || h                                 (32 bytes)
+```
+
+brittle4's ceiling was its 128-bit state, and 2^64 work doesn't buy much.
+brittle5 is Hirose's double-block-length compression function (FSE 2006): a
+256-bit state, two AES-256 calls per block under one key, plus brittle4's
+counter and a domain-separated finalization. Hirose proved that if AES-256
+were an ideal cipher, a collision would take about 2^124 queries.
+
+That's a proof, which is more than brittle1–4 ever had. It also rests on a false
+premise: AES-256 is not an ideal cipher. In 2009 Biryukov, Khovratovich and
+Nikolić built a chosen-key distinguisher and differential multicollisions for
+the full AES-256, and Biryukov and Khovratovich's related-key attack recovers a
+full AES-256 key with 2^99.5 work. All of that happens in the setting brittle5
+hands its attacker, who chooses every key. Whether any of it reaches a brittle5
+collision is, as far as we know, an open question.
+
+So brittle5 doesn't claim "unbreakable". It claims a number, and publishes
+weakened versions so the number can be checked.
+
+### Challenges
+
+Find two different files whose brittle5 digests agree on the first N bits
+(tier tN), or that collide completely under brittle5 with AES-256 cut to R
+rounds (tier rR). `verify5` checks a claim in a millisecond:
+
+```
+./verify5 a.txt b.txt          # truncation tiers
+./verify5 -r 2 a.txt b.txt     # round tiers
+```
+
+| tier  | target                       | generic cost   | status |
+|-------|------------------------------|----------------|--------|
+| r1    | full collision, 1 round      | —              | solved by inspection ([`challenges/r1`](challenges/r1)) |
+| r2–r13 | full collision, R rounds    | 2^128          | open; r2 is probably the easy one |
+| t64   | first 64 bits                | 1.25 · 2^32    | solved by `rho5`, 15 s ([`challenges/t64`](challenges/t64)) |
+| t72   | first 72 bits                | 1.25 · 2^36    | solved by `rho5`, 12 min ([`challenges/t72`](challenges/t72)) |
+| t80   | first 80 bits                | 1.25 · 2^40    | open: about 5 hours of this laptop |
+| t96   | first 96 bits                | 1.25 · 2^48    | open: about 2 laptop-months |
+| t128  | first 128 bits               | 1.25 · 2^64    | open: about 9,600 laptop-years |
+| full  | all 256 bits                 | 2^124, if AES-256 were ideal | open |
+
+**r1, solved by inspection.** One round of AES-256 is AddRoundKey(h), SubBytes,
+ShiftRows, AddRoundKey(m): the message block *is* the second round key, untouched
+by the key schedule. So it enters both halves of the state linearly, `g ^ h`
+comes out constant, and after two blocks the state depends only on `m1 ^ m2`.
+Flip the same bit in both blocks:
+
+```
+$ cat challenges/r1/a.txt challenges/r1/b.txt
+I owe you $10.
+From: Tim Ball
+I owe you $90.
+From: Tim Bill
+$ ./verify5 -r 1 challenges/r1/a.txt challenges/r1/b.txt
+  0544795122445558545b352c600325b49cd87df8bfaebf78a07d31cc68efcfc0  challenges/r1/a.txt
+  0544795122445558545b352c600325b49cd87df8bfaebf78a07d31cc68efcfc0  challenges/r1/b.txt
+brittle5 (reduced rounds): the digests agree on their first 256 bits; solves r1
+```
+
+At one round, Tim Ball owing $10 and Tim Bill owing $90 are the same document.
+With a second round, the message block goes through an S-box and the trick is
+gone. Whether r2 falls to a slightly better one is the first open challenge.
+
+**The truncation tiers** are generic: `rho5` is `rho4` pointed at brittle5, at
+7.6 × 10^7 hashes a second on this laptop. They measure brute force, not
+cleverness, so beating the table's times means more hardware or a faster AES,
+not a weakness. A t128 solution without 10,000 years of compute would mean one.
+
 ## Build
 
 | target            | what                                                         |
 |-------------------|--------------------------------------------------------------|
-| `make check`      | known answers, streaming/CLI/I/O tests, then all four attacks |
+| `make check`      | known answers, streaming/CLI/I/O tests, every attack, every challenge solution |
 | `make check-x86`  | the same on x86_64 Linux in Docker (portable AES)            |
 | `make check-linux`| the same on arm64 Linux in Docker                            |
 | `./bsum -N FILE`  | brittleN digest of files, like `sha256sum` (no FILE: stdin)  |
-| `./rho4 BITS`     | generic collision on brittle4 truncated to BITS (16–64)      |
+| `./rho4 BITS`, `./rho5 BITS [A B]` | generic collision on the digest truncated to BITS (16–96), optionally saved |
+| `./verify5 [-r R] A B` | check a brittle5 challenge claim                        |
 
 `gauss2` and `wagner3` rewrite both files in place. brittle is portable C11
-plus `unsigned __int128`, little-endian only. `rho4` uses the ARMv8 AES
+plus `unsigned __int128`, little-endian only. The rho tools use the ARMv8 AES
 instructions when available.
 
 Sibling project: [zing](https://github.com/vineyardbovines/zing), a fast

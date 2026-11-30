@@ -1,8 +1,8 @@
 /* brittle — toy cryptographic hashes, built to be broken. NOT SECURE. Use BLAKE3.
  * SPDX-License-Identifier: MIT
  *
- * Every version uses real AES-128 as its primitive, so every break is a break of
- * the construction around it, never of the cipher.
+ * Every version uses real AES (AES-128, or AES-256 for brittle5) as its
+ * primitive, so every break is a break of the construction around it.
  *
  *   brittle1  Merkle–Damgård, Davies–Meyer compression, SHA-2 style padding.
  *             Broken by length extension.
@@ -13,8 +13,11 @@
  *   brittle4  Sequential Davies–Meyer with a block counter and a one-way
  *             finalization. No break better than generic is known to us, which
  *             does not make it secure.
+ *   brittle5  Hirose's double-block-length compression on AES-256: a 256-bit
+ *             state and digest, collision resistance provable up to about 2^124
+ *             if AES-256 were an ideal cipher. It isn't. See the challenges.
  *
- * All digests are 16 bytes. Little-endian hosts only (arm64, x86_64).
+ * brittle1-4 digests are 16 bytes, brittle5's are 32. Little-endian hosts only.
  */
 #ifndef BRITTLE_H
 #define BRITTLE_H
@@ -72,13 +75,15 @@ static inline void bt_expand(bt_key *k, const uint8_t key[16]) {
     }
 }
 
-static inline void bt_encrypt(const bt_key *k, const uint8_t in[16], uint8_t out[16]) {
+/* AES encryption with any number of rounds from an expanded key; the last round
+   omits MixColumns, the usual convention for reduced-round AES. */
+static inline void bt_encrypt_rk(const uint8_t *rk, int rounds, const uint8_t in[16], uint8_t out[16]) {
     uint8_t s[16], t[16];
-    for (int i = 0; i < 16; i++) s[i] = in[i] ^ k->rk[i];
-    for (int r = 1; r <= 10; r++) {
+    for (int i = 0; i < 16; i++) s[i] = in[i] ^ rk[i];
+    for (int r = 1; r <= rounds; r++) {
         for (int c = 0; c < 4; c++) /* SubBytes + ShiftRows */
             for (int row = 0; row < 4; row++) t[row + 4 * c] = bt_sbox[s[row + 4 * ((c + row) & 3)]];
-        if (r < 10)
+        if (r < rounds)
             for (int c = 0; c < 4; c++) { /* MixColumns */
                 uint8_t a0 = t[4 * c], a1 = t[4 * c + 1], a2 = t[4 * c + 2], a3 = t[4 * c + 3], e = a0 ^ a1 ^ a2 ^ a3;
                 t[4 * c] = a0 ^ e ^ bt_xt(a0 ^ a1);
@@ -86,9 +91,36 @@ static inline void bt_encrypt(const bt_key *k, const uint8_t in[16], uint8_t out
                 t[4 * c + 2] = a2 ^ e ^ bt_xt(a2 ^ a3);
                 t[4 * c + 3] = a3 ^ e ^ bt_xt(a3 ^ a0);
             }
-        for (int i = 0; i < 16; i++) s[i] = t[i] ^ k->rk[16 * r + i];
+        for (int i = 0; i < 16; i++) s[i] = t[i] ^ rk[16 * r + i];
     }
     memcpy(out, s, 16);
+}
+
+static inline void bt_encrypt(const bt_key *k, const uint8_t in[16], uint8_t out[16]) { bt_encrypt_rk(k->rk, 10, in, out); }
+
+/* AES-256: 14 rounds, 32-byte key */
+typedef struct { uint8_t rk[240]; } bt_key256;
+
+static inline void bt_expand256(bt_key256 *k, const uint8_t key[32]) {
+    uint8_t *rk = k->rk, rcon = 1;
+    memcpy(rk, key, 32);
+    for (int i = 32; i < 240; i += 4) {
+        uint8_t t0 = rk[i - 4], t1 = rk[i - 3], t2 = rk[i - 2], t3 = rk[i - 1];
+        if (i % 32 == 0) {
+            uint8_t u = t0;
+            t0 = bt_sbox[t1] ^ rcon;
+            t1 = bt_sbox[t2];
+            t2 = bt_sbox[t3];
+            t3 = bt_sbox[u];
+            rcon = bt_xt(rcon);
+        } else if (i % 32 == 16) {
+            t0 = bt_sbox[t0], t1 = bt_sbox[t1], t2 = bt_sbox[t2], t3 = bt_sbox[t3];
+        }
+        rk[i] = rk[i - 32] ^ t0;
+        rk[i + 1] = rk[i - 31] ^ t1;
+        rk[i + 2] = rk[i - 30] ^ t2;
+        rk[i + 3] = rk[i - 29] ^ t3;
+    }
 }
 
 /* Davies–Meyer: out = AES_key(x) ^ x. One-way even though AES is a permutation. */
@@ -208,21 +240,81 @@ static inline void brittle4(const void *p, size_t n, uint8_t out[16]) {
     bt_dm((const uint8_t *)"brittle4 finale!", h, out);
 }
 
+/* ------------------------------------------------------------- brittle5 */
+/* Hirose (FSE 2006), with a block counter and a domain-separated finalization.
+   State (g, h), 16 bytes each. Pad with 0x80 then zeros to a multiple of 16.
+   For block i with offset d = ctr_i, and the final block L = len (8 bytes LE)
+   || zeros with offset d = "brittle5 finale!":
+
+       x  = g ^ d,  K = h || m              (AES-256 key: chaining half + block)
+       g' = E_K(x) ^ x
+       h' = E_K(x ^ c) ^ x ^ c              c = "brittle5 hirose!"
+
+   digest = g || h after the final block. brittle5_rounds() is the same with
+   reduced-round AES-256, for the challenges. */
+
+#define BRITTLE5_ROUNDS 14
+static const uint8_t *const brittle5_iv = (const uint8_t *)"brittle5 IV g v5" "brittle5 IV h v5";
+static const uint8_t *const brittle5_c = (const uint8_t *)"brittle5 hirose!";
+static const uint8_t *const brittle5_fin = (const uint8_t *)"brittle5 finale!";
+
+static inline void brittle5_compress(int rounds, uint8_t s[32], const uint8_t m[16], const uint8_t d[16]) {
+    uint8_t key[32], x[16], y[16], e[16];
+    bt_key256 k;
+    memcpy(key, s + 16, 16);
+    memcpy(key + 16, m, 16);
+    bt_expand256(&k, key);
+    for (int i = 0; i < 16; i++) x[i] = s[i] ^ d[i], y[i] = x[i] ^ brittle5_c[i];
+    bt_encrypt_rk(k.rk, rounds, x, e);
+    for (int i = 0; i < 16; i++) s[i] = e[i] ^ x[i];
+    bt_encrypt_rk(k.rk, rounds, y, e);
+    for (int i = 0; i < 16; i++) s[16 + i] = e[i] ^ y[i];
+}
+
+static inline void brittle5_finish(int rounds, uint8_t s[32], uint64_t len, uint8_t out[32]) {
+    uint8_t L[16] = {0};
+    memcpy(L, &len, 8);
+    brittle5_compress(rounds, s, L, brittle5_fin);
+    memcpy(out, s, 32);
+}
+
+static inline void brittle5_rounds(int rounds, const void *p, size_t n, uint8_t out[32]) {
+    if (!n) p = "";
+    const uint8_t *m = p;
+    uint8_t s[32], blk[16], d[16];
+    memcpy(s, brittle5_iv, 32);
+    for (size_t i = 0; i <= n / 16; i++) {
+        size_t r = n - 16 * i < 16 ? n - 16 * i : 16;
+        memset(blk, 0, 16);
+        memcpy(blk, m + 16 * i, r);
+        if (r < 16) blk[r] = 0x80;
+        bt_ctr(d, i, "brittle5");
+        brittle5_compress(rounds, s, blk, d);
+    }
+    brittle5_finish(rounds, s, n, out);
+}
+
+static inline void brittle5(const void *p, size_t n, uint8_t out[32]) { brittle5_rounds(BRITTLE5_ROUNDS, p, n, out); }
+
 /* --------------------------------------------------------- incremental API */
-/* One context for all four versions, used by bsum to hash in constant memory. */
+/* One context for all five versions, used by bsum to hash in constant memory.
+   bt_stream_final writes bt_digest_len(v) bytes: 16, or 32 for brittle5. */
 typedef struct {
     int v;
     uint64_t len, blocks;
     bt_u128 acc;
-    uint8_t h[16], tail[16];
+    uint8_t h[16], tail[16], s5[32];
     size_t used;
 } bt_stream;
+
+static inline size_t bt_digest_len(int v) { return v == 5 ? 32 : 16; }
 
 static inline void bt_stream_init(bt_stream *s, int v) {
     memset(s, 0, sizeof *s);
     s->v = v;
     if (v == 1) memcpy(s->h, brittle1_iv, 16);
     if (v == 4) memcpy(s->h, brittle4_iv, 16);
+    if (v == 5) memcpy(s->s5, brittle5_iv, 32);
 }
 
 static inline void bt_stream_block(bt_stream *s, const uint8_t blk[16]) {
@@ -233,11 +325,15 @@ static inline void bt_stream_block(bt_stream *s, const uint8_t blk[16]) {
         brittle23_block(s->v, s->blocks, blk, f);
         if (s->v == 2) s->acc ^= bt_load128(f);
         else s->acc += bt_load128(f);
-    } else {
+    } else if (s->v == 4) {
         uint8_t c[16];
         bt_ctr(c, s->blocks, "brittle4");
         for (int j = 0; j < 16; j++) s->h[j] ^= c[j];
         bt_dm(blk, s->h, s->h);
+    } else {
+        uint8_t d[16];
+        bt_ctr(d, s->blocks, "brittle5");
+        brittle5_compress(BRITTLE5_ROUNDS, s->s5, blk, d);
     }
     s->blocks++;
 }
@@ -260,7 +356,7 @@ static inline void bt_stream_update(bt_stream *s, const void *p, size_t n) {
     }
 }
 
-static inline void bt_stream_final(const bt_stream *s, uint8_t out[16]) {
+static inline void bt_stream_final(const bt_stream *s, uint8_t *out) {
     if (s->v == 1) {
         uint8_t h[16], tail[40];
         memcpy(h, s->h, 16);
@@ -282,6 +378,12 @@ static inline void bt_stream_final(const bt_stream *s, uint8_t out[16]) {
         if (s->v == 2) acc ^= bt_load128(f);
         else acc += bt_load128(f);
         brittle23_final(s->v, acc, s->len, out);
+    } else if (s->v == 5) {
+        uint8_t st[32], d[16];
+        memcpy(st, s->s5, 32);
+        bt_ctr(d, s->blocks, "brittle5");
+        brittle5_compress(BRITTLE5_ROUNDS, st, blk, d);
+        brittle5_finish(BRITTLE5_ROUNDS, st, s->len, out);
     } else {
         uint8_t h[16], c[16];
         memcpy(h, s->h, 16);

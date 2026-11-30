@@ -1,8 +1,10 @@
 /test
 /bsum
+/verify5
 /extend1
 /gauss2
 /wagner3
 /rho4
+/rho5
 /.demo/
 .DS_Store
