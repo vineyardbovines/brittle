@@ -1,22 +1,21 @@
 # brittle
 
-Toy cryptographic hashes, each one secure until the next section. **None of
+Toy cryptographic hashes, each paired with the attack that breaks it. **None of
 these are secure. Use [BLAKE3](https://github.com/BLAKE3-team/BLAKE3).**
 
-brittle is a ladder. Each version confidently fixes whatever broke the last one,
-and each comes with the attack that breaks it on a laptop, until the last one,
-which comes with a proof, an asterisk and a list of challenges. Every version
-uses real AES (AES-128, or AES-256 for brittle5, checked against FIPS-197) as
-its only primitive, so the cipher is never the problem. The problem is always
-the part somebody designed.
+Each version fixes what broke the previous one. brittle1–4 each come with a
+working attack that runs on a laptop. brittle5 has a security proof that assumes
+AES-256 is an ideal cipher, plus a list of challenge tiers. Every version uses
+real AES (AES-128, or AES-256 for brittle5, checked against FIPS-197) as its
+only primitive, so the attacks target the constructions, not the cipher.
 
-| version  | construction                                       | broken by                       | lasted |
+| version  | construction                                       | broken by                       | cost   |
 |----------|----------------------------------------------------|---------------------------------|--------|
 | brittle1 | Merkle–Damgård, Davies–Meyer, SHA-2 padding        | length extension                | one signed request |
 | brittle2 | per-block values bound to position, XORed, finalized | Gaussian elimination over GF(2) | 0.1 s  |
 | brittle3 | same, summed mod 2^128                             | Wagner's generalized birthday   | 2 s    |
-| brittle4 | sequential Davies–Meyer, block counter, one-way finalization | nothing clever; generic rho | 31 s at 64 bits, ~5,500 laptop-years at 128 |
-| brittle5 | Hirose double-length on AES-256, 256-bit state | [open challenges](#challenges) | 2^124 proven, assuming something false |
+| brittle4 | sequential Davies–Meyer, block counter, one-way finalization | generic rho only     | 31 s at 64 bits, ~5,500 laptop-years at 128 |
+| brittle5 | Hirose double-length on AES-256, 256-bit state | [open challenges](#challenges) | 2^124 if AES-256 were an ideal cipher |
 
 ```
 make check    # known answers, then every attack end to end
@@ -28,8 +27,7 @@ make check    # known answers, then every attack end to end
 h = IV;  for each 16-byte block m:  h = AES_m(h) ^ h;  digest = h
 ```
 
-The textbook construction. MD5, SHA-1 and SHA-256 are all this shape, which is
-a reassuring list until you remember what happened to the first two. Each
+The textbook construction; MD5, SHA-1 and SHA-256 are all this shape. Each
 message block is used as an AES key to encrypt the chaining value, and the input
 is XORed back in (Davies–Meyer). Without that feed-forward you could decrypt
 backwards; with it the compression function is one-way. Padding is SHA-256's:
@@ -50,8 +48,8 @@ server accepts it (secret length 18, found in 19 guesses);
 a query parser that keeps the last value pays mallory 1000000.
 ```
 
-SHA-256 has exactly this property. It's why HMAC exists, and why HMAC looks the
-way it does.
+SHA-256 has the same property, which is why HMAC hashes twice instead of
+hashing `secret || message`.
 
 ## brittle2: parallel, position-bound, finalized
 
@@ -61,12 +59,10 @@ acc     = F(0, m_0) ^ F(1, m_1) ^ ...
 digest  = DM(K_fin, acc ^ len)
 ```
 
-The fix for brittle1, written by someone who also wanted to use all the cores.
-Every block is
-hashed independently, so this runs on all cores. The block index goes into each
-value, so reordering blocks changes the hash. The digest goes through a one-way
-finalization that includes the length, so it no longer reveals any state to
-extend.
+Every block is hashed independently, so this runs on all cores. The block
+index goes into each value, so reordering blocks changes the hash. The digest
+goes through a one-way finalization that includes the length, so it no longer
+reveals any state to extend.
 
 **Break: Gaussian elimination.** XOR is addition over GF(2), so `acc` is a linear
 function of which version of each block you choose. `gauss2` appends 144 lines of
@@ -88,20 +84,16 @@ term 001 holds
 
 All 144 terms hold. 75 of them hold with a tab.
 
-Bellare and Micciancio proposed XHASH and broke it this way in the same paper
-(1997), which saves everyone time.
-
 ## brittle3: summed instead of XORed
 
 ```
 acc = F(0, m_0) + F(1, m_1) + ...  (mod 2^128)
 ```
 
-The fix for brittle2: carries make addition nonlinear over GF(2), so there's no
-matrix to invert. That part is true.
+Carries make addition nonlinear over GF(2), so there's no matrix to invert.
 
-**Break: Wagner's generalized birthday attack** (CRYPTO 2002). Finding one value
-from each of k lists that sums to a target costs about `k · 2^(n/(1+lg k))`, not
+**Break: Wagner's generalized birthday attack.** Finding one value from each
+of k lists that sums to a target costs about `k · 2^(n/(1+lg k))`, not
 2^n. `wagner3` appends 256 lines that are pure whitespace, 15 spaces or tabs
 and a newline each, which gives 2^15 invisible choices per line. It then merges
 the 256 lists pairwise. Each of the first 7 rounds keeps only the pairs whose
@@ -114,8 +106,7 @@ $ ./wagner3 a.txt b.txt
 brittle3 = e72e42fdc1d0d95ac16f353ee22658aa for both (8388608 block values, 1.8 s)
 ```
 
-Both files still look like a one-line IOU followed by 4 KB of blank lines, and
-nobody has ever scrolled down to read the blank lines.
+Both files still look like a one-line IOU followed by 4 KB of blank lines.
 
 ## brittle4: sequential, with a counter
 
@@ -131,10 +122,10 @@ Everything learned so far, applied at once:
 - **A counter in every block**, as in HAIFA and BLAKE, means Davies–Meyer fixed
   points can't be repeated to build expandable messages.
 
-**We couldn't break it.** That's a statement about us, not about brittle4. So
-`rho4` runs the attack that works on every hash: Pollard
-rho with distinguished points on every core, against the digest truncated to
-BITS bits. It takes about 1.25 · 2^(BITS/2) hashes and almost no memory.
+No structural attack on brittle4 is known, so `rho4` runs the generic attack
+that works on every hash: Pollard rho with distinguished points on every core,
+against the digest truncated to BITS bits. It takes about 1.25 · 2^(BITS/2)
+hashes and almost no memory.
 
 ```
 $ ./rho4 64
@@ -144,10 +135,10 @@ brittle4 truncated to 64 bits: collision after 4.18e+09 hashes (2^32.0), 31.4 s 
 1.33e+08 hashes/s; full 128 bits needs about 1.25 * 2^64 hashes: 5494 years on this machine
 ```
 
-5,500 laptop-years sounds like plenty. The Bitcoin network computes 2^64 SHA-256
-hashes in under a second, which is why real hashes output 256 bits.
+For comparison, the Bitcoin network computes 2^64 SHA-256 hashes in under a
+second, which is why real hashes output 256 bits.
 
-**And "we couldn't break it" doesn't mean it's secure.**
+Not having an attack doesn't make it secure:
 
 - **Attacker-chosen keys.** Every message block is an AES key the attacker
   chooses. AES was designed for secret keys, and the chosen-key setting is where
@@ -155,11 +146,10 @@ hashes in under a second, which is why real hashes output 256 bits.
   cipher.
 - **Slow.** One full key schedule per 16 bytes, so brittle4 is slower than
   SHA-256 as well as less trustworthy.
-- **Unreviewed.** Its only cryptanalyst is its author, who has a conflict of
-  interest. Years of other people failing to break a design is the only
-  security evidence that counts.
+- **Unreviewed.** Nobody but its author has analyzed it. Evidence that a hash
+  is secure comes from years of public cryptanalysis.
 
-## brittle5: twice the width, a proof, and an asterisk
+## brittle5: Hirose double-block-length on AES-256
 
 ```
 state (g, h), 16 bytes each.  For block i:
@@ -171,21 +161,18 @@ digest = g || h                                 (32 bytes)
 ```
 
 brittle4's ceiling was its 128-bit state, and 2^64 work doesn't buy much.
-brittle5 is Hirose's double-block-length compression function (FSE 2006): a
-256-bit state, two AES-256 calls per block under one key, plus brittle4's
-counter and a domain-separated finalization. Hirose proved that if AES-256
-were an ideal cipher, a collision would take about 2^124 queries.
+brittle5 is Hirose's double-block-length compression function: a 256-bit
+state, two AES-256 calls per block under one key, plus brittle4's counter and
+a domain-separated finalization. Hirose proved that if AES-256 were an ideal
+cipher, a collision would take about 2^124 queries.
 
-That's a proof, which is more than brittle1–4 ever had. It also rests on a false
-premise: AES-256 is not an ideal cipher. In 2009 Biryukov, Khovratovich and
-Nikolić built a chosen-key distinguisher and differential multicollisions for
-the full AES-256, and Biryukov and Khovratovich's related-key attack recovers a
-full AES-256 key with 2^99.5 work. All of that happens in the setting brittle5
-hands its attacker, who chooses every key. Whether any of it reaches a brittle5
-collision is, as far as we know, an open question.
+AES-256 is not an ideal cipher. The full cipher has a published chosen-key
+distinguisher, differential multicollisions, and a related-key attack that
+recovers the key with 2^99.5 work, all in the setting brittle5 gives its
+attacker, who chooses every key. Whether any of these leads to a brittle5
+collision is not known.
 
-So brittle5 doesn't claim "unbreakable". It claims a number, and publishes
-weakened versions so the number can be checked.
+The challenges below are weakened versions of brittle5 for checking that bound.
 
 ### Challenges
 
@@ -227,9 +214,8 @@ $ ./verify5 -r 1 challenges/r1/a.txt challenges/r1/b.txt
 brittle5 (reduced rounds): the digests agree on their first 256 bits; solves r1
 ```
 
-At one round, Tim Ball owing $10 and Tim Bill owing $90 are the same document.
-With a second round, the message block goes through an S-box and the trick is
-gone. Whether r2 falls to a slightly better one is the first open challenge.
+With a second round, the message block goes through an S-box and this no longer
+works. r2 is open.
 
 **The truncation tiers** are generic: `rho5` is `rho4` pointed at brittle5, at
 7.6 × 10^7 hashes a second on this laptop. They measure brute force, not
@@ -252,8 +238,8 @@ plus `unsigned __int128`, little-endian only. The rho tools use the ARMv8 AES
 instructions when available.
 
 Sibling project: [zing](https://github.com/vineyardbovines/zing), a fast
-non-cryptographic hash that knows what it is. Its `zing-forge` is brittle0: a
-hash built from invertible steps can be run backwards.
+non-cryptographic hash. Its `zing-forge` gives a file any chosen zing hash by
+running zing's invertible steps backwards.
 
 ## License
 
